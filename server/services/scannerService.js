@@ -99,7 +99,7 @@ export class ScannerService {
   /**
    * Process report submitted by node probe-agent
    */
-  static async handleProbeReport({ nodeId, ports = [], systemPorts = [], peers = [], bgpSessions = [], rawBgpOutput = '' }) {
+  static async handleProbeReport({ nodeId, ports = [], systemPorts = [], peers = [], bgpSessions = [], rawBgpOutput = '', wgChecked = false }) {
     if (!nodeId) {
       throw new Error('nodeId is required in probe report');
     }
@@ -114,7 +114,7 @@ export class ScannerService {
     const mergedPorts = await PortLedgerService.mergeProbeReport(nodeId, { ports, systemPorts });
 
     // 3. Update session runtime peers and BGP states
-    await SessionService.updateRuntimePeers(nodeId, { peers, bgpSessions, ports });
+    await SessionService.updateRuntimePeers(nodeId, { peers, bgpSessions, ports, wgChecked: wgChecked === true });
 
     return {
       nodeId,
@@ -132,10 +132,18 @@ export class ScannerService {
     const masterNodeId = options.nodeId || config.nodes?.[0]?.id || 'JP-TYO-1';
 
     let wgOutput = options.mockWgOutput;
+    let wgChecked = options.mockWgOutput !== undefined ? (options.mockWgChecked !== undefined ? Boolean(options.mockWgChecked) : true) : false;
     let ssOutput = options.mockSsOutput;
 
     if (wgOutput === undefined) {
-      wgOutput = await safeExec('wg show all dump', 5000);
+      try {
+        const { stdout } = await execAsync('wg show all dump', { encoding: 'utf8', timeout: 5000 });
+        wgOutput = (stdout || '').trim();
+        wgChecked = true;
+      } catch {
+        wgOutput = '';
+        wgChecked = false;
+      }
     }
 
     if (ssOutput === undefined) {
@@ -211,7 +219,7 @@ export class ScannerService {
 
     // Merge ports and update sessions
     const mergedPorts = await PortLedgerService.mergeProbeReport(masterNodeId, { ports, systemPorts });
-    await SessionService.updateRuntimePeers(masterNodeId, { peers, bgpSessions, ports });
+    await SessionService.updateRuntimePeers(masterNodeId, { peers, bgpSessions, ports, wgChecked });
 
     return {
       success: true,

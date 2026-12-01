@@ -15,6 +15,18 @@ import { SessionTelemetryManager } from './sessionTelemetryManager.js';
 // overwrite each other with stale table snapshots.
 const sessionCommitQueues = new Map();
 
+// Tracks consecutive probe snapshots where a session's WG peer/interface is absent
+// while a non-WG BIRD BGP protocol is Established (debounce against wg-quick restart races).
+const wgMissingStrikes = new Map();
+const WG_DOWNGRADE_STRIKE_THRESHOLD = 2;
+
+function sameInterfaceName(a, b) {
+  if (!a || !b) return false;
+  const la = String(a).toLowerCase();
+  const lb = String(b).toLowerCase();
+  return la === lb || la === `dn42_${lb}` || lb === `dn42_${la}`;
+}
+
 /**
  * Extract IPv4, IPv6 ULA, and Link-Local addresses from WireGuard AllowedIPs string
  */
@@ -122,6 +134,10 @@ export function recordSessionTrafficMetrics(session, peer) {
 }
 
 export class SessionService {
+  static resetWgMissingStrikes() {
+    wgMissingStrikes.clear();
+  }
+
   static withSessionCommitLock(fn) {
     const key = 'sessions';
     const prev = sessionCommitQueues.get(key) || Promise.resolve();
@@ -712,6 +728,7 @@ export class SessionService {
       }
 
       sessions.splice(sessionIndex, 1);
+      wgMissingStrikes.delete(`${session.nodeId}::${session.id}`);
       SessionTelemetryManager.deleteTelemetry(session.id);
       if (sessionId && sessionId !== session.id) {
         SessionTelemetryManager.deleteTelemetry(sessionId);
@@ -787,6 +804,7 @@ export class SessionService {
     let reportedPeers = [];
     let bgpSessions = [];
     let reportedPorts = [];
+    let wgChecked = false;
     if (Array.isArray(reportedData)) {
       reportedPeers = reportedData;
       bgpSessions = Array.isArray(optionalBgpSessions) ? optionalBgpSessions : [];
@@ -794,7 +812,9 @@ export class SessionService {
       reportedPeers = Array.isArray(reportedData.peers) ? reportedData.peers : [];
       bgpSessions = Array.isArray(reportedData.bgpSessions) ? reportedData.bgpSessions : [];
       reportedPorts = Array.isArray(reportedData.ports) ? reportedData.ports : [];
+      wgChecked = reportedData.wgChecked === true;
     }
+    const wgSnapshotValid = wgChecked || reportedPeers.length > 0 || reportedPorts.length > 0;
 
     const portByIface = new Map();
     for (const p of reportedPorts) {
@@ -805,6 +825,7 @@ export class SessionService {
     for (const peer of reportedPeers) {
       const session = sessions.find(s => s.nodeId === nodeId && s.peering?.publicKey === peer.publicKey);
       if (session) {
+        wgMissingStrikes.delete(`${nodeId}::${session.id}`);
         if (!session.runtime) session.runtime = {};
         session.runtime.latestHandshake = peer.latestHandshake || session.runtime.latestHandshake || 0;
         recordSessionTrafficMetrics(session, peer);
@@ -946,30 +967,31 @@ export class SessionService {
       const baseId = `peer_${cleanName}_${nodeTag}`;
       const resolvedListenPort = peer.listenPort || (rawIface ? portByIface.get(rawIface.toLowerCase()) : null) || null;
 
-      // Check if this peer was already registered as a pure-BGP placeholder without a public key
+      // Check if this peer was already registered as a pure-BGP / Direct-L2 session without a public key
       const placeholderIndex = sessions.findIndex(s =>
         s.nodeId === nodeId &&
-        s.source === 'discovered' &&
         (!s.peering?.publicKey || s.peering.publicKey === '') &&
         (
           s.id === baseId ||
           (rawIface && (
-            (s.peering?.interface && s.peering.interface.toLowerCase() === rawIface.toLowerCase()) ||
-            (s.assigned?.interface && s.assigned.interface.toLowerCase() === rawIface.toLowerCase()) ||
-            s.peering?.interface === `dn42_${rawIface.toLowerCase()}` ||
-            rawIface.toLowerCase() === `dn42_${s.peering?.interface?.toLowerCase()}`
+            sameInterfaceName(s.peering?.interface, rawIface) ||
+            sameInterfaceName(s.assigned?.interface, rawIface)
           ))
         )
       );
 
       if (placeholderIndex !== -1) {
-        // Upgrade the placeholder pure BGP session into a full WireGuard session with its canonical ID
+        // Upgrade the pure BGP / Direct-L2 session into a full WireGuard session in place
         const existingSession = sessions[placeholderIndex];
         const oldId = existingSession.id;
-        existingSession.id = baseId;
-        if (oldId && oldId !== baseId) {
-          SessionTelemetryManager.renameSession(oldId, baseId);
+        if (existingSession.source === 'discovered' && oldId !== baseId) {
+          existingSession.id = baseId;
+          if (oldId) {
+            SessionTelemetryManager.renameSession(oldId, baseId);
+          }
         }
+        wgMissingStrikes.delete(`${nodeId}::${oldId}`);
+        wgMissingStrikes.delete(`${nodeId}::${existingSession.id}`);
         existingSession.peering = existingSession.peering || {};
         existingSession.peering.publicKey = peer.publicKey;
         if (peer.endpoint) existingSession.peering.endpoint = peer.endpoint;
@@ -1057,6 +1079,18 @@ export class SessionService {
     const matchedBgpNames = new Set();
     if (bgpSessions && bgpSessions.length > 0) {
       const nodeSessions = sessions.filter(s => s.nodeId === nodeId);
+      const matchedBgpBySession = new Map();
+      const previouslyObservedIds = new Set();
+      for (const s of nodeSessions) {
+        if (
+          s.source === 'discovered' ||
+          Boolean(s.peering?.interface) ||
+          Boolean(s.assigned?.interface) ||
+          (s.runtime?.latestHandshake && s.runtime.latestHandshake > 0)
+        ) {
+          previouslyObservedIds.add(s.id);
+        }
+      }
       for (const session of nodeSessions) {
         if (!session.runtime) session.runtime = {};
         const sessionAsn = session.asn;
@@ -1128,6 +1162,7 @@ export class SessionService {
 
         if (bgp) {
           matchedBgpNames.add(bgp.name);
+          matchedBgpBySession.set(session.id, bgp);
           if (bgp.neighborAddress) {
             const cleanAddr = bgp.neighborAddress.replace(/%[a-zA-Z0-9_-]+$/, '').trim();
             if (cleanAddr) {
@@ -1193,6 +1228,125 @@ export class SessionService {
           }
           SessionTelemetryManager.setTelemetry(session.id, session.runtime, session.status);
         }
+      }
+
+      // 3b. WireGuard -> Pure BGP / Direct L2 Downgrade Reconciliation
+      // When a previously established WG peer is migrated to L2 Ethernet / Direct BGP
+      // (WG interface deleted on host, while BIRD BGP remains Established), converge
+      // the session in place after WG_DOWNGRADE_STRIKE_THRESHOLD consecutive snapshots.
+      for (const session of nodeSessions) {
+        const strikeKey = `${nodeId}::${session.id}`;
+        const hasPubkey = Boolean(session.peering?.publicKey && session.peering.publicKey.trim() !== '');
+        if (!hasPubkey) {
+          wgMissingStrikes.delete(strikeKey);
+          continue;
+        }
+
+        const sIface = session.peering?.interface || session.assigned?.interface || '';
+        const hasWgByPubkey = reportedPeers.some(p => p.publicKey && p.publicKey === session.peering.publicKey);
+        const hasWgByIface = Boolean(
+          sIface && (
+            reportedPeers.some(p => p.interface && sameInterfaceName(p.interface, sIface)) ||
+            reportedPorts.some(p => p.name && sameInterfaceName(p.name, sIface))
+          )
+        );
+        if (hasWgByPubkey || hasWgByIface) {
+          wgMissingStrikes.delete(strikeKey);
+          continue;
+        }
+
+        // Guardrail 1: WG snapshot must be trustworthy (wg ran cleanly or reported >= 1 WG entity)
+        if (!wgSnapshotValid) {
+          continue;
+        }
+
+        // Guardrail 3: Never downgrade brand-new unconfigured portal pending sessions
+        if (!previouslyObservedIds.has(session.id)) {
+          wgMissingStrikes.delete(strikeKey);
+          continue;
+        }
+
+        // Guardrail 4: Matched BIRD BGP must be Established and NOT backed by any active WG interface or other session
+        const matchedBgp = matchedBgpBySession.get(session.id);
+        const isBgpEstablished = Boolean(matchedBgp && String(matchedBgp.bgpState || '').toLowerCase() === 'established');
+        const bgpBackedByWg = Boolean(
+          matchedBgp?.name && (
+            reportedPeers.some(p => p.interface && sameInterfaceName(p.interface, matchedBgp.name)) ||
+            reportedPorts.some(p => p.name && sameInterfaceName(p.name, matchedBgp.name))
+          )
+        );
+        const bgpOwnedByOtherSession = Boolean(
+          matchedBgp?.name && nodeSessions.some(other => {
+            if (other.id === session.id) return false;
+            const otherBgp = matchedBgpBySession.get(other.id);
+            if (!otherBgp || otherBgp.name !== matchedBgp.name) return false;
+            const otherHasPubkey = Boolean(other.peering?.publicKey && other.peering.publicKey.trim() !== '');
+            if (!otherHasPubkey) return true;
+            return reportedPeers.some(p => p.publicKey && p.publicKey === other.peering.publicKey);
+          })
+        );
+        if (!isBgpEstablished || bgpBackedByWg || bgpOwnedByOtherSession) {
+          wgMissingStrikes.delete(strikeKey);
+          continue;
+        }
+
+        // Guardrail 5: Require consecutive snapshots to guard against transient wg-quick restart races
+        const strikes = (wgMissingStrikes.get(strikeKey) || 0) + 1;
+        if (strikes < WG_DOWNGRADE_STRIKE_THRESHOLD) {
+          wgMissingStrikes.set(strikeKey, strikes);
+          continue;
+        }
+        wgMissingStrikes.delete(strikeKey);
+
+        // Converge session from WireGuard to Pure BGP / Direct L2
+        const cleanAddr = matchedBgp.neighborAddress
+          ? matchedBgp.neighborAddress.replace(/%[a-zA-Z0-9_-]+$/, '').trim()
+          : '';
+        const parsedIp = parseAllowedIps(cleanAddr);
+
+        session.peering = session.peering || {};
+        session.peering.publicKey = '';
+        session.peering.endpoint = '';
+        session.peering.listenPort = 0;
+        session.peering.clientPort = null;
+        delete session.peering.clientPortShifted;
+        session.peering.interface = matchedBgp.name;
+        session.peering.allowedIps = cleanAddr;
+        session.peering.mtu = 1500;
+        if (parsedIp.ipv4) session.peering.ipv4 = parsedIp.ipv4;
+        if (parsedIp.ipv6Ula) session.peering.ipv6Ula = parsedIp.ipv6Ula;
+        if (parsedIp.linkLocal) session.peering.linkLocal = parsedIp.linkLocal;
+
+        session.assigned = session.assigned || {};
+        session.assigned.hostPort = 0;
+        session.assigned.interface = matchedBgp.name;
+        delete session.assigned.isShifted;
+        delete session.assigned.expectedPort;
+        delete session.assigned.clientPort;
+        delete session.assigned.isClientPortShifted;
+        delete session.assigned.expectedClientPort;
+        delete session.assigned.serverWireguardSnippet;
+
+        session.runtime = {
+          ...(session.runtime || {}),
+          stage: 3,
+          stageText: 'BGP Established',
+          latestHandshake: 0,
+          endpoint: '',
+          rxBytes: 0,
+          txBytes: 0,
+          rx24h: 0,
+          tx24h: 0,
+          trafficSeries: [],
+          bgpState: matchedBgp.bgpState || 'Established',
+          bgpInfo: matchedBgp.info || '',
+          bgpProtocolName: matchedBgp.name
+        };
+        session.status = 'active';
+        session.updatedAt = new Date().toISOString();
+
+        SessionTelemetryManager.setTelemetry(session.id, session.runtime, session.status);
+        updated = true;
       }
 
       // 4. Pure BGP (Non-WireGuard / IXP / Ethernet) Stock Peer Auto-Discovery
@@ -1371,6 +1525,12 @@ export class SessionService {
         SessionTelemetryManager.setTelemetry(newBgpDiscSession.id, newBgpDiscSession.runtime, newBgpDiscSession.status);
         updated = true;
       }
+    } else {
+      for (const s of sessions) {
+        if (s.nodeId === nodeId) {
+          wgMissingStrikes.delete(`${nodeId}::${s.id}`);
+        }
+      }
     }
 
     // 5. Ground-Truth State Reconciliation (面向物理真理源收敛与自愈)
@@ -1397,6 +1557,7 @@ export class SessionService {
       // Check if this BIRD protocol is already claimed by another REAL WireGuard session on this node
       const claimedByRealWg = sessions.some(r => {
         if (r.nodeId !== nodeId || r.id === s.id || !r.peering?.publicKey) return false;
+        if (!reportedPeers.some(p => p.publicKey && p.publicKey === r.peering.publicKey)) return false;
         const rIface = (r.peering?.interface || r.assigned?.interface || '').toLowerCase();
         const rCleanName = extractCleanPeerName(rIface || r.id);
         const rProto = (r.runtime?.bgpProtocolName || rIface || '').toLowerCase();

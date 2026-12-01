@@ -216,7 +216,17 @@ export class PortLedgerService {
 
       for (const s of nodeSessions) {
         const portNum = parseInt(s.assigned?.hostPort || s.peering?.listenPort, 10);
-        if (isNaN(portNum) || portNum <= 0) continue;
+        if (isNaN(portNum) || portNum <= 0) {
+          // Pure BGP / Direct L2 session (no WireGuard port): evict any stale port locks bound to this session
+          if (s.id) {
+            const beforeLen = ledger[nodeId].length;
+            ledger[nodeId] = ledger[nodeId].filter(p => p.sessionId !== s.id);
+            if (ledger[nodeId].length !== beforeLen) {
+              modified = true;
+            }
+          }
+          continue;
+        }
 
         const iface = s.assigned?.interface || s.peering?.interface || s.id;
 

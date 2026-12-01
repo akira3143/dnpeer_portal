@@ -557,7 +557,20 @@ export async function collectAndReport(options = {}) {
   console.log(`[Probe-Agent] Collecting snapshot for node ${nodeId}...`);
 
   // 1. Collect WireGuard Listen Ports and Peers: wg show all dump
-  const wgDumpOutput = options.mockWgDump !== undefined ? options.mockWgDump : runCmd('wg show all dump');
+  let wgDumpOutput = '';
+  let wgChecked = false;
+  if (options.mockWgDump !== undefined) {
+    wgDumpOutput = options.mockWgDump;
+    wgChecked = options.mockWgChecked !== undefined ? Boolean(options.mockWgChecked) : true;
+  } else {
+    try {
+      wgDumpOutput = execSync('wg show all dump', { encoding: 'utf8', timeout: 5000, stdio: ['pipe', 'pipe', 'ignore'] }).trim();
+      wgChecked = true;
+    } catch {
+      wgDumpOutput = '';
+      wgChecked = false;
+    }
+  }
   const { ports, peers } = parseWgDump(wgDumpOutput);
 
   // 1b. Parse /etc/wireguard/*.conf to supplement AllowedIPs & Endpoint
@@ -622,7 +635,8 @@ export async function collectAndReport(options = {}) {
     systemPorts,
     peers,
     bgpSessions,
-    rawBgpOutput: safeRawBgp
+    rawBgpOutput: safeRawBgp,
+    wgChecked
   };
 
   const targetUrl = `${masterUrl.replace(/\/+$/, '')}/api/probe/report`;
